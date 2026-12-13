@@ -1,6 +1,7 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
+import { redirect } from "next/navigation";
 import { prisma } from "@/lib/db";
 import { requireRole } from "@/lib/authz";
 import { fulfilPaidOrder } from "@/lib/orders";
@@ -18,6 +19,10 @@ export async function markPaid(fd: FormData) {
   if (result === "paid") await sendConfirmationEmail(id);
   revalidatePath("/admin/orders");
   revalidatePath("/admin");
+  if (result === "needs-refund") {
+    const why = "Not accepted: this date is cancelled or at its capacity limit. Send the money back to the customer.";
+    redirect(`/admin/orders/${id}?error=${encodeURIComponent(why)}`);
+  }
 }
 
 /** Cancels an unpaid order and frees its seats. */

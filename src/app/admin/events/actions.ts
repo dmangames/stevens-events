@@ -7,7 +7,7 @@ import { prisma } from "@/lib/db";
 import { requireRole } from "@/lib/authz";
 import { uniqueSlug } from "@/lib/slug";
 import { parseZoned } from "@/lib/time";
-import { seatsTakenBySession } from "@/lib/capacity";
+import { lockSession, seatsTakenBySession } from "@/lib/capacity";
 
 const eventSchema = z.object({
   title: z.string().trim().min(1).max(120),
@@ -15,6 +15,7 @@ const eventSchema = z.object({
   location: z.string().trim().max(200).default(""),
   type: z.enum(["ONE_OFF", "RECURRING"]),
   status: z.enum(["DRAFT", "PUBLISHED", "ARCHIVED"]).default("DRAFT"),
+  maxCapacity: z.preprocess((v) => (v === "" || v === undefined ? null : v), z.coerce.number().int().min(1).max(100000).nullable()),
 });
 
 const str = (fd: FormData, k: string) => String(fd.get(k) ?? "");
@@ -54,6 +55,7 @@ export async function updateEvent(fd: FormData) {
     location: str(fd, "location"),
     type: str(fd, "type"),
     status: str(fd, "status"),
+    maxCapacity: str(fd, "maxCapacity"),
   });
   // A one-off event has exactly one session.
   if (data.type === "ONE_OFF" && existing._count.sessions > 1) {
@@ -178,6 +180,28 @@ export async function updateCapacity(fd: FormData) {
   if (capacity < taken) back(s.eventId, "error", `${taken} seats are already taken`);
   await prisma.session.update({ where: { id }, data: { capacity } });
   touch(s.eventId);
+}
+
+/** Sets how many people the host is bringing to a session (0 = not going). */
+export async function setHostCount(fd: FormData) {
+  await requireRole("OWNER");
+  const id = str(fd, "id");
+  const hostCount = z.coerce.number().int().min(0).max(50).parse(str(fd, "hostCount"));
+  const { eventId, error } = await prisma.$transaction(async (tx) => {
+    // Same lock as checkout, so the host can't take a seat that is being sold.
+    await lockSession(tx, id);
+    const s = await tx.session.findUniqueOrThrow({ where: { id } });
+    const others = ((await seatsTakenBySession([id], tx)).get(id) ?? 0) - s.hostCount;
+    // Lowering the number is always allowed.
+    if (hostCount > s.hostCount && others + hostCount > s.capacity) {
+      const left = Math.max(0, s.capacity - others);
+      return { eventId: s.eventId, error: `Only ${left} seat${left === 1 ? " is" : "s are"} free for your group` };
+    }
+    await tx.session.update({ where: { id }, data: { hostCount } });
+    return { eventId: s.eventId, error: null };
+  });
+  if (error) back(eventId, "error", error);
+  touch(eventId);
 }
 
 export async function deleteSession(fd: FormData) {

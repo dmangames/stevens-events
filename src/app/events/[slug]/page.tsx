@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { prisma } from "@/lib/db";
-import { seatsTakenBySession } from "@/lib/capacity";
+import { goingBySession, seatsTakenBySession } from "@/lib/capacity";
 import { formatMoney, formatSession } from "@/lib/time";
 
 export const dynamic = "force-dynamic";
@@ -19,7 +19,8 @@ export default async function EventPage({ params }: { params: Promise<{ slug: st
     },
   });
   if (!event || event.status !== "PUBLISHED") notFound();
-  const taken = await seatsTakenBySession(event.sessions.map((s) => s.id));
+  const ids = event.sessions.map((s) => s.id);
+  const [taken, going] = await Promise.all([seatsTakenBySession(ids), goingBySession(ids)]);
 
   return (
     <main className="mx-auto max-w-2xl p-8">
@@ -42,10 +43,12 @@ export default async function EventPage({ params }: { params: Promise<{ slug: st
           const left = Math.max(0, s.capacity - (taken.get(s.id) ?? 0));
           const soldOut = left === 0;
           const closed = s.status === "CLOSED";
+          const count = going.get(s.id) ?? 0;
           return (
             <li key={s.id} className="flex items-center justify-between px-4 py-3">
               <span className="font-medium">{formatSession(s.startsAt)}</span>
               <span className="flex items-center gap-3 text-sm text-slate-500">
+                {count > 0 && <span className="font-medium text-slate-900">{count} going</span>}
                 {closed ? "Booking closed" : soldOut ? "Sold out" : `${left} seat${left === 1 ? "" : "s"} left`}
                 {!closed && !soldOut && event.ticketTypes.length > 0 && (
                   <Link href={`/book/${s.id}`} className="rounded bg-slate-900 px-3 py-1 text-white">Book</Link>

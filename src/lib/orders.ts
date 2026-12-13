@@ -1,6 +1,8 @@
 import { randomBytes, randomInt } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/db";
+import { sendOwnerNotice } from "@/lib/email";
+import { formatSession } from "@/lib/time";
 import { lockSession, seatsTakenBySession, seatsTakenByType } from "@/lib/capacity";
 
 export class BookingError extends Error {}
@@ -110,27 +112,53 @@ export type FulfilResult = "paid" | "already-paid" | "needs-refund" | "not-found
  * Marks an order PAID and issues one ticket per seat. Safe to call repeatedly (webhooks can arrive twice):
  * the status change is a conditional update, so only one caller issues tickets.
  *
- * If the hold already lapsed (EXPIRED) the seats are re-claimed when they're still free; otherwise
- * the caller must refund ("needs-refund").
+ * A late payment (the hold lapsed) is accepted even if the session has since filled up, and the owner is told.
+ * If the event auto-increases capacity (Event.maxCapacity), the session is raised to fit, and a payment that
+ * would pass that ceiling is not accepted: the caller must refund ("needs-refund").
  */
 export async function fulfilPaidOrder(
   orderId: string,
   payment: { stripePaymentIntentId?: string | null; actorId?: string | null } = {},
 ): Promise<FulfilResult> {
-  return prisma.$transaction(async (tx) => {
+  let notice: { subject: string; message: string } | null = null;
+  const result = await prisma.$transaction(async (tx): Promise<FulfilResult> => {
     const order = await tx.order.findUnique({ where: { id: orderId }, include: { items: true } });
     if (!order) return "not-found";
     if (order.status === "PAID") return "already-paid";
 
     await lockSession(tx, order.sessionId);
-    // A hold that lapsed or was cancelled can still be honoured if the seats are free.
-    if (order.status === "EXPIRED" || order.status === "CANCELLED") {
-      const session = await tx.session.findUniqueOrThrow({ where: { id: order.sessionId } });
-      const seats = order.items.reduce((n, i) => n + i.quantity, 0);
-      const taken = (await seatsTakenBySession([order.sessionId], tx, order.id)).get(order.sessionId) ?? 0;
-      if (session.status === "CANCELLED" || taken + seats > session.capacity) return "needs-refund";
-    }
     if (order.status === "REFUNDED") return "needs-refund";
+
+    const late =
+      order.status === "EXPIRED" ||
+      order.status === "CANCELLED" ||
+      (order.holdExpiresAt != null && order.holdExpiresAt < new Date());
+    if (late) {
+      const session = await tx.session.findUniqueOrThrow({ where: { id: order.sessionId }, include: { event: true } });
+      if (session.status === "CANCELLED") return "needs-refund";
+      const seats = order.items.reduce((n, i) => n + i.quantity, 0);
+      const needed = ((await seatsTakenBySession([order.sessionId], tx, order.id)).get(order.sessionId) ?? 0) + seats;
+      if (needed >= session.capacity) {
+        const what = `${session.event.title} on ${formatSession(session.startsAt)}`;
+        const ceiling = session.event.maxCapacity;
+        if (needed > session.capacity && ceiling != null && needed > ceiling) {
+          // Card only: for Venmo/Zelle the owner is the one marking it paid and sees the refusal on screen.
+          if (order.paymentMethod === "STRIPE") {
+            notice = {
+              subject: `Late payment refused: ${what}`,
+              message: `Order ${order.code} paid late for ${seats} seat(s). ${what} has reached its capacity limit of ${Math.max(ceiling, session.capacity)}, so the payment was not accepted and is being refunded.`,
+            };
+          }
+          return "needs-refund";
+        }
+        const raise = needed > session.capacity && ceiling != null;
+        if (raise) await tx.session.update({ where: { id: session.id }, data: { capacity: needed } });
+        notice = {
+          subject: `Capacity reached: ${what}`,
+          message: `A late payment (order ${order.code}) was accepted. ${what} now has ${needed} of ${raise ? needed : session.capacity} seats taken.${raise ? ` Capacity was raised from ${session.capacity} (limit ${ceiling}).` : ""}`,
+        };
+      }
+    }
 
     const flipped = await tx.order.updateMany({
       where: { id: orderId, status: { in: ["PENDING", "EXPIRED", "CANCELLED"] } },
@@ -165,6 +193,10 @@ export async function fulfilPaidOrder(
     });
     return "paid";
   });
+  // Sent after the commit, so a mail problem can't undo the payment.
+  const owed = notice as { subject: string; message: string } | null;
+  if (owed && result !== "already-paid") await sendOwnerNotice(owed.subject, owed.message);
+  return result;
 }
 
 /** Releases seats held by PENDING orders whose hold has lapsed. The capacity check already ignores them; this tidies the status. */

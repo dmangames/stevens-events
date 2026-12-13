@@ -58,6 +58,7 @@ model Event {
   location    String      @default("")
   type        EventType
   status      EventStatus @default(DRAFT)
+  maxCapacity Int? // late payments may raise a full session's capacity up to this; null = auto-increase off
   createdAt   DateTime    @default(now())
   updatedAt   DateTime    @updatedAt
 
@@ -88,6 +89,7 @@ model Session {
   startsAt  DateTime // UTC
   endsAt    DateTime? // UTC
   capacity  Int
+  hostCount Int           @default(0) // host's own group: takes seats, no order or ticket
   status    SessionStatus @default(OPEN)
   createdAt DateTime      @default(now())
 

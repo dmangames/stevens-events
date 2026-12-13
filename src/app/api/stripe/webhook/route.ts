@@ -3,6 +3,7 @@ import { prisma } from "@/lib/db";
 import { stripe } from "@/lib/stripe";
 import { fulfilPaidOrder } from "@/lib/orders";
 import { sendConfirmationEmail } from "@/lib/email";
+import { refundRefusedPayment } from "@/lib/reconcile";
 
 export const runtime = "nodejs";
 
@@ -59,12 +60,5 @@ async function handlePaid(cs: Stripe.Checkout.Session) {
   const result = await fulfilPaidOrder(order.id, { stripePaymentIntentId: paymentIntentId });
   // Also covers "already-paid": a retried webhook re-attempts a send that failed (sends at most once).
   if (result === "paid" || result === "already-paid") await sendConfirmationEmail(order.id);
-  if (result === "needs-refund" && paymentIntentId) {
-    // The hold lapsed and the seats were sold to someone else: give the money back.
-    await stripe().refunds.create({ payment_intent: paymentIntentId }, { idempotencyKey: `auto-refund-${order.id}` });
-    await prisma.order.update({ where: { id: order.id }, data: { status: "REFUNDED", stripePaymentIntentId: paymentIntentId } });
-    await prisma.auditLog.create({
-      data: { action: "ORDER_AUTO_REFUNDED", entity: "Order", entityId: order.id, meta: { reason: "seats no longer available" } },
-    });
-  }
+  if (result === "needs-refund" && paymentIntentId) await refundRefusedPayment(order.id, paymentIntentId);
 }

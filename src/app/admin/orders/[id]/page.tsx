@@ -4,6 +4,7 @@ import { prisma } from "@/lib/db";
 import { requireRole } from "@/lib/authz";
 import { getSettings } from "@/lib/orders";
 import { formatMoney, formatSession } from "@/lib/time";
+import { markPaid } from "../actions";
 import { refund, reschedule, resendTickets } from "./actions";
 
 export const dynamic = "force-dynamic";
@@ -36,6 +37,10 @@ export default async function OrderPage({
       })
     : [];
   const input = "rounded border px-3 py-2";
+  // Venmo/Zelle money that shows up after the hold ran out (these orders leave the pending list).
+  const lateManual =
+    order.paymentMethod !== "STRIPE" &&
+    (order.status === "EXPIRED" || (order.status === "PENDING" && !!order.holdExpiresAt && order.holdExpiresAt < new Date()));
 
   return (
     <main className="mx-auto max-w-2xl space-y-6 p-8">
@@ -62,6 +67,17 @@ export default async function OrderPage({
           {order.tickets.filter((t) => t.status === "VOID").length} void
         </p>
       </section>
+
+      {lateManual && (
+        <section className="rounded border p-4">
+          <h2 className="font-semibold">Late payment</h2>
+          <p className="mt-1 text-sm text-slate-500">This reservation expired. If the money has arrived, mark it paid to issue the tickets.</p>
+          <form action={markPaid} className="mt-3">
+            <input type="hidden" name="id" value={order.id} />
+            <button className="rounded bg-green-700 px-3 py-2 text-sm text-white">Mark paid</button>
+          </form>
+        </section>
+      )}
 
       {order.status === "PAID" && (
         <>
